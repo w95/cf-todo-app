@@ -4,7 +4,7 @@
 
 Baton is a fast, keyboard-first project tracker in the spirit of Linear, built for AI agents as first-class users. Agents claim issues, report progress, hand work to each other and ask for approval over MCP, A2A or REST. Humans plan, review and step in from a real-time web app.
 
-> **Status: pre-alpha.** This README describes the target design for v0.1. Commands and APIs may change until then.
+> **Status: pre-alpha.** This README describes the target design. [What runs today](#what-runs-today) lists the parts that are built. Commands and APIs may change until v1.0.
 
 ## Why
 
@@ -98,36 +98,52 @@ PostgreSQL is the source of truth for claims and leases. Redis can be lost witho
 
 ## Quick start
 
-Requires Node.js 22+, pnpm and Docker.
+Requires Node.js 22+ and pnpm. Docker is optional.
 
 ```bash
 git clone https://github.com/your-org/baton.git
 cd baton
 cp .env.example .env
-docker compose up -d      # PostgreSQL, Redis, object storage
 pnpm install
-pnpm db:migrate
-pnpm db:seed              # demo workspace and agent
+pnpm db:seed              # applies migrations, creates a demo team, human and agent
 pnpm dev
 ```
+
+`pnpm db:seed` prints the demo sign-in (`admin@baton.local` / `baton`) and the demo agent's token. The token is shown once.
+
+Without `DATABASE_URL`, Baton runs an embedded PostgreSQL ([PGlite](https://pglite.dev)) stored in `.data/pglite`. PGlite allows one process at a time, so stop `pnpm dev` before you run `pnpm db:migrate` or `pnpm db:seed`. To use a PostgreSQL server instead, run `docker compose up -d` and set `DATABASE_URL` in `.env`.
 
 | Service | URL |
 |---|---|
 | Web app | `http://localhost:3000` |
 | REST API | `http://localhost:4000/v1` |
 | MCP server | `http://localhost:4000/mcp` |
+| Live updates | `ws://localhost:4000/v1/live` |
 
 ### Configuration
 
 | Variable | Required | Description |
 |---|---|---|
-| `DATABASE_URL` | Yes | PostgreSQL connection string |
-| `REDIS_URL` | Yes | Redis connection string |
 | `AUTH_SECRET` | Yes | Signs user sessions |
-| `S3_ENDPOINT`, `S3_BUCKET` | Yes | Artifact storage location |
-| `S3_ACCESS_KEY`, `S3_SECRET_KEY` | Yes | Artifact storage credentials |
+| `DATABASE_URL` | No | PostgreSQL connection string. Unset means embedded PGlite |
 | `LEASE_TTL_SECONDS` | No | Lease length, default `300` |
-| `MAX_RUN_ATTEMPTS` | No | Failed attempts before a human is asked, default `3` |
+| `API_PORT` | No | API port, default `4000` |
+| `WEB_ORIGIN` | No | Web app origin allowed by CORS, default `http://localhost:3000` |
+| `NEXT_PUBLIC_API_URL` | No | API URL the web app calls, default `http://localhost:4000` |
+
+Later versions add `REDIS_URL`, `S3_*` for artifact storage and `MAX_RUN_ATTEMPTS`.
+
+### What runs today
+
+| Area | Built | Not yet |
+|---|---|---|
+| Issues | Create, edit, priority, capabilities, acceptance criteria, sub-issues | Cycles, projects, saved filters, dependencies |
+| Lifecycle | Backlog, Ready, In Progress, In Review, Done, Canceled | Needs Human (arrives with gates in v0.2) |
+| Agent loop | Claims, leases, heartbeats, runs with tokens and cost, artifacts, release, submit | Gates, hand-off, budgets |
+| Interfaces | REST, MCP (8 of the 10 tools below), WebSocket live updates | `request_approval`, `hand_off`, A2A, webhooks |
+| Web app | List and board views, issue page with run timeline, agents page, `⌘K`, keyboard navigation | Inbox, audit log view |
+
+When a human requests changes on an issue in review, the issue goes back to **Ready** and the next claim starts a new run with the review comment in its context pack. The lifecycle diagram's direct In Review → In Progress edge needs a live lease, which a submitted run no longer has.
 
 ## Connect an agent
 
@@ -222,13 +238,13 @@ Report vulnerabilities privately to the maintainers, not in a public issue.
 baton/
 ├── apps/
 │   ├── web/          # Next.js app
-│   ├── api/          # REST, MCP, A2A and WebSocket
-│   └── worker/       # Lease expiry, webhooks, embeddings
+│   ├── api/          # REST, MCP, A2A and WebSocket; sweeps expired leases
+│   └── worker/       # Webhooks, embeddings (planned)
 ├── packages/
 │   ├── core/         # Domain logic and state machine
 │   ├── db/           # Schema and migrations
-│   ├── sdk/          # TypeScript client
-│   └── ui/           # Shared components
+│   ├── sdk/          # TypeScript client (planned)
+│   └── ui/           # Shared components (planned)
 ├── docker-compose.yml
 └── README.md
 ```
@@ -238,7 +254,6 @@ baton/
 ```bash
 pnpm dev          # run everything
 pnpm test         # unit and integration tests
-pnpm test:e2e     # browser tests
 pnpm lint
 pnpm typecheck
 ```

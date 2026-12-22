@@ -1,0 +1,311 @@
+import { connect, type Db, migrate, seed } from "@baton/db";
+import type { FastifyInstance } from "fastify";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { buildApp } from "../src/app.ts";
+
+let db: Db;
+let app: FastifyInstance;
+let agentToken: string;
+let cookie: string;
+
+beforeEach(async () => {
+  db = await connect({ dataDir: "memory://" });
+  await migrate(db);
+  agentToken = (await seed(db))!.agentToken;
+  ({ app } = await buildApp(db, {
+    authSecret: "test",
+    leaseTtlSeconds: 300,
+    webOrigin: "http://localhost:3000",
+  }));
+  const login = await app.inject({
+    method: "POST",
+    url: "/v1/session",
+    payload: { email: "admin@baton.local", password: "baton" },
+  });
+  cookie = login.headers["set-cookie"] as string;
+});
+
+afterEach(async () => {
+  await app.close();
+  await db.close();
+});
+
+const asAgent = (token = agentToken) => ({ authorization: `Bearer ${token}` });
+const asHuman = () => ({ cookie });
+
+async function claim(token = agentToken) {
+  return app.inject({
+    method: "POST",
+    url: "/v1/issues/claim",
+    headers: asAgent(token),
+    payload: { team: "ENG" },
+  });
+}
+
+describe("claims and leases", () => {
+  it("hands out the highest-priority issue the agent can do", async () => {
+    const res = await claim();
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    // ENG-2 is urgent and needs typescript+testing, which the seeded agent has.
+    expect(body.issue.id).toBe("ENG-2");
+    expect(body.issue.state).toBe("in_progress");
+    expect(body.issue.assignee.name).toBe("builder-1");
+    expect(body.lease.token).toMatch(/^lse_/);
+  });
+
+  it("never hands one issue to two agents, and returns 204 when nothing matches", async () => {
+    const first = await claim();
+    const second = await claim();
+    const third = await claim();
+    expect(first.json().issue.id).toBe("ENG-2");
+    expect(second.json().issue.id).toBe("ENG-1");
+    // ENG-3 needs "docs", which this agent lacks; the rest are in backlog.
+    expect(third.statusCode).toBe(204);
+  });
+
+  it("gives concurrent claims different issues", async () => {
+    const results = await Promise.all([claim(), claim()]);
+    const ids = results.map((r) => r.json().issue.id).sort();
+    expect(ids).toEqual(["ENG-1", "ENG-2"]);
+  });
+
+  it("requeues the issue when the lease expires and rejects the stale holder", async () => {
+    const { run_id, lease, issue } = (await claim()).json();
+    await db.query("UPDATE leases SET expires_at = now() - interval '1 second'");
+
+    const late = await app.inject({
+      method: "POST",
+      url: `/v1/runs/${run_id}/heartbeat`,
+      headers: asAgent(),
+      payload: { lease_token: lease.token },
+    });
+    expect(late.statusCode).toBe(409);
+    expect(late.json().error.code).toBe("lease_invalid");
+
+    const reclaimed = (await claim()).json();
+    expect(reclaimed.issue.id).toBe(issue.id);
+    expect(reclaimed.run_id).not.toBe(run_id);
+    const statuses = reclaimed.issue.runs.map((r: { status: string }) => r.status);
+    expect(statuses).toEqual(["active", "expired"]);
+  });
+
+  it("extends the lease and records usage on heartbeat", async () => {
+    const { run_id, lease } = (await claim()).json();
+    const res = await app.inject({
+      method: "POST",
+      url: `/v1/runs/${run_id}/heartbeat`,
+      headers: asAgent(),
+      payload: {
+        lease_token: lease.token,
+        progress: "Writing tests",
+        tokens: 1200,
+        cost_usd: 0.04,
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(new Date(res.json().lease.expires_at).getTime()).toBeGreaterThanOrEqual(
+      new Date(lease.expires_at).getTime(),
+    );
+    const issue = (await app.inject({ url: "/v1/issues/ENG-2", headers: asHuman() })).json();
+    expect(issue.runs[0]).toMatchObject({
+      progress: "Writing tests",
+      tokens: 1200,
+      cost_usd: 0.04,
+    });
+  });
+});
+
+describe("human overrides", () => {
+  it("ends the run when a human cancels work in progress, and the queue keeps flowing", async () => {
+    const { run_id, lease } = (await claim()).json();
+    const canceled = await app.inject({
+      method: "POST",
+      url: "/v1/issues/ENG-2/actions/cancel",
+      headers: asHuman(),
+    });
+    expect(canceled.json()).toMatchObject({ state: "canceled", lease_expires_at: null });
+    expect(canceled.json().runs[0].status).toBe("released");
+
+    const heartbeat = await app.inject({
+      method: "POST",
+      url: `/v1/runs/${run_id}/heartbeat`,
+      headers: asAgent(),
+      payload: { lease_token: lease.token },
+    });
+    expect(heartbeat.statusCode).toBe(409);
+    expect((await claim()).json().issue.id).toBe("ENG-1");
+  });
+
+  it("puts issues that agents create in the backlog, since only humans triage", async () => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/v1/issues",
+      headers: asAgent(),
+      payload: { team: "ENG", title: "Self-assigned work", state: "ready" },
+    });
+    expect(res.json().state).toBe("backlog");
+  });
+
+  it("only accepts http and https artifact links", async () => {
+    const { run_id, lease } = (await claim()).json();
+    const res = await app.inject({
+      method: "POST",
+      url: `/v1/runs/${run_id}/artifacts`,
+      headers: asAgent(),
+      payload: { lease_token: lease.token, kind: "link", title: "x", url: "javascript:alert(1)" },
+    });
+    expect(res.statusCode).toBe(400);
+  });
+});
+
+describe("review", () => {
+  it("runs the full loop: claim, artifact, submit, human accepts", async () => {
+    const { run_id, lease } = (await claim()).json();
+    const write = (path: string, payload: object) =>
+      app.inject({
+        method: "POST",
+        url: `/v1/runs/${run_id}/${path}`,
+        headers: asAgent(),
+        payload: { lease_token: lease.token, ...payload },
+      });
+
+    expect(
+      (
+        await write("artifacts", {
+          kind: "pr",
+          title: "Fix flake",
+          url: "https://example.com/pr/1",
+        })
+      ).statusCode,
+    ).toBe(200);
+    const submitted = await write("submit", { summary: "Injected a clock" });
+    expect(submitted.json().state).toBe("in_review");
+
+    const selfAccept = await app.inject({
+      method: "POST",
+      url: "/v1/issues/ENG-2/actions/accept",
+      headers: asAgent(),
+    });
+    expect(selfAccept.statusCode).toBe(403);
+
+    const accepted = await app.inject({
+      method: "POST",
+      url: "/v1/issues/ENG-2/actions/accept",
+      headers: asHuman(),
+    });
+    expect(accepted.json().state).toBe("done");
+    expect(accepted.json().runs[0].artifacts[0].url).toBe("https://example.com/pr/1");
+  });
+
+  it("sends an issue back to the queue when a human requests changes", async () => {
+    const { run_id, lease } = (await claim()).json();
+    await app.inject({
+      method: "POST",
+      url: `/v1/runs/${run_id}/submit`,
+      headers: asAgent(),
+      payload: { lease_token: lease.token, summary: "Done" },
+    });
+    const res = await app.inject({
+      method: "POST",
+      url: "/v1/issues/ENG-2/actions/request_changes",
+      headers: asHuman(),
+      payload: { comment: "Add a regression test" },
+    });
+    expect(res.json()).toMatchObject({ state: "ready", assignee: null });
+    expect(res.json().comments.at(-1).body).toBe("Add a regression test");
+  });
+});
+
+describe("idempotency keys", () => {
+  it("replays the first response instead of creating a duplicate", async () => {
+    const create = () =>
+      app.inject({
+        method: "POST",
+        url: "/v1/issues",
+        headers: { ...asHuman(), "idempotency-key": "k1" },
+        payload: { team: "ENG", title: "Once only" },
+      });
+    const first = await create();
+    const retry = await create();
+    expect(first.statusCode).toBe(201);
+    expect(retry.statusCode).toBe(201);
+    expect(retry.headers["idempotent-replayed"]).toBe("true");
+    expect(retry.json().id).toBe(first.json().id);
+    const all = (await app.inject({ url: "/v1/issues?team=ENG", headers: asHuman() })).json();
+    expect(all.filter((i: { title: string }) => i.title === "Once only")).toHaveLength(1);
+  });
+
+  it("rejects a reused key with a different body", async () => {
+    const headers = { ...asHuman(), "idempotency-key": "k2" };
+    await app.inject({
+      method: "POST",
+      url: "/v1/issues",
+      headers,
+      payload: { team: "ENG", title: "A" },
+    });
+    const res = await app.inject({
+      method: "POST",
+      url: "/v1/issues",
+      headers,
+      payload: { team: "ENG", title: "B" },
+    });
+    expect(res.statusCode).toBe(422);
+  });
+});
+
+describe("agents", () => {
+  it("creates an agent whose token works until revoked", async () => {
+    const created = await app.inject({
+      method: "POST",
+      url: "/v1/agents",
+      headers: asHuman(),
+      payload: { name: "writer", capabilities: ["docs"] },
+    });
+    const { id, token } = created.json();
+    const claimed = await claim(token);
+    expect(claimed.json().issue.id).toBe("ENG-3");
+
+    await app.inject({ method: "DELETE", url: `/v1/agents/${id}/token`, headers: asHuman() });
+    expect((await claim(token)).statusCode).toBe(401);
+  });
+});
+
+describe("context packs", () => {
+  it("stays within the token budget and labels authors", async () => {
+    for (let i = 0; i < 20; i++) {
+      await app.inject({
+        method: "POST",
+        url: "/v1/issues/ENG-1/comments",
+        headers: asHuman(),
+        payload: { body: `Comment ${i} `.repeat(40) },
+      });
+    }
+    const pack = (
+      await app.inject({ url: "/v1/issues/ENG-1/context?budget=500", headers: asAgent() })
+    ).json();
+    expect(pack.estimated_tokens).toBeLessThanOrEqual(500);
+    expect(pack.omitted_items).toBeGreaterThan(0);
+    expect(pack.items[0]).toMatchObject({ kind: "issue", author: { kind: "human" } });
+    expect(pack.items[1].text).toContain("Comment 19");
+  });
+});
+
+describe("mcp", () => {
+  it("lets an agent claim through the MCP endpoint", async () => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/mcp",
+      headers: { ...asAgent(), accept: "application/json, text/event-stream" },
+      payload: {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "claim_next_issue", arguments: { team: "ENG" } },
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    const result = JSON.parse(res.json().result.content[0].text);
+    expect(result.issue.id).toBe("ENG-2");
+  });
+});

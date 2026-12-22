@@ -1,0 +1,22 @@
+{
+  "name": "baton",
+  "private": true,
+  "packageManager": "pnpm@10.34.9",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "pnpm --parallel --filter @baton/api --filter @baton/web dev",
+    "db:migrate": "pnpm --filter @baton/db migrate",
+    "db:seed": "pnpm --filter @baton/db seed",
+    "test": "pnpm -r --if-present test",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "typecheck": "pnpm -r --if-present typecheck"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11",
+    "@types/node": "^24.0.0",
+    "typescript": "6.0.3"
+  }
+}
