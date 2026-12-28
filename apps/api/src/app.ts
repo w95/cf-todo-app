@@ -181,20 +181,24 @@ export async function buildApp(db: Db, config: AppConfig) {
 
   app.get("/health", async () => ({ ok: true }));
 
-  app.post("/v1/session", async (req, reply) => {
-    const { email, password } = s.loginBody.parse(req.body);
-    const member = await service.findHumanByEmail(email);
-    if (!member || !verifyPassword(password, member.password_hash)) {
-      throw new ApiError(401, "unauthorized", "Wrong email or password");
-    }
+  function startSession(reply: FastifyReply, memberId: string) {
     const expires = Date.now() + SESSION_DAYS * 86_400_000;
-    const value = `${member.id}.${expires}`;
+    const value = `${memberId}.${expires}`;
     reply.setCookie(SESSION_COOKIE, `${value}.${sign(value)}`, {
       path: "/",
       httpOnly: true,
       sameSite: "lax",
       expires: new Date(expires),
     });
+  }
+
+  app.post("/v1/session", async (req, reply) => {
+    const { email, password } = s.loginBody.parse(req.body);
+    const member = await service.findHumanByEmail(email);
+    if (!member || !verifyPassword(password, member.password_hash)) {
+      throw new ApiError(401, "unauthorized", "Wrong email or password");
+    }
+    startSession(reply, member.id);
     return service.findMember(member.id);
   });
 
@@ -287,6 +291,37 @@ export async function buildApp(db: Db, config: AppConfig) {
     authorize(req, "human");
     await service.revokeAgentToken(param(req, "id"));
     return reply.code(204).send();
+  });
+
+  app.get("/v1/members", async (req) => {
+    authorize(req, "human");
+    return service.listMembers();
+  });
+
+  app.get("/v1/invites", async (req) => {
+    authorize(req, "human");
+    return service.listInvites();
+  });
+
+  app.post("/v1/invites", async (req, reply) => {
+    const invite = await service.createInvite(
+      authorize(req, "human"),
+      s.newInvite.parse(req.body).email,
+    );
+    return reply.code(201).send(invite);
+  });
+
+  app.delete("/v1/invites/:id", async (req, reply) => {
+    authorize(req, "human");
+    await service.revokeInvite(param(req, "id"));
+    return reply.code(204).send();
+  });
+
+  // Unauthenticated: the invite token is the credential.
+  app.post("/v1/invites/accept", async (req, reply) => {
+    const memberId = await service.acceptInvite(s.acceptInvite.parse(req.body));
+    startSession(reply, memberId);
+    return reply.code(201).send(await service.findMember(memberId));
   });
 
   app.get("/v1/live", { websocket: true }, (socket, req) => {

@@ -197,3 +197,16 @@ export type Claim = {
   run_id: string;
   lease: { token: string; expires_at: string };
 };
+
+export type HumanMember = Member & { email: string; created_at: string };
+
+export type Invite = {
+  id: string;
+  email: string;
+  invited_by: Member;
+  expires_at: string;
+  created_at: string;
+};
+
+/** The token is returned once, when the invite is created. Only its hash is stored. */
+export type NewInviteResult = Invite & { token: string };

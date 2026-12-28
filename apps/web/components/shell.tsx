@@ -108,6 +108,12 @@ export function AppShell({ children }: { children: ReactNode }) {
         shortcut: "G A",
         run: () => router.push("/settings/agents"),
       },
+      {
+        id: "go-members",
+        group: "Navigation",
+        label: "Go to members",
+        run: () => router.push("/settings/members"),
+      },
       { id: "sign-out", group: "Account", label: "Sign out", run: signOut },
     ],
     [router, signOut],
@@ -142,7 +148,12 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   const nav = [
     { href: "/", label: "Issues", active: pathname === "/" || pathname.startsWith("/issues") },
-    { href: "/settings/agents", label: "Agents", active: pathname.startsWith("/settings") },
+    { href: "/settings/agents", label: "Agents", active: pathname.startsWith("/settings/agents") },
+    {
+      href: "/settings/members",
+      label: "Members",
+      active: pathname.startsWith("/settings/members"),
+    },
   ];
 
   return (

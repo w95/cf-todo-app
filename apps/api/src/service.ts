@@ -3,6 +3,8 @@ import {
   type ArtifactKind,
   type Claim,
   type Comment,
+  type HumanMember,
+  type Invite,
   type IssueAction,
   type IssueDetail,
   type IssuePatch,
@@ -19,7 +21,7 @@ import {
   TRANSITIONS,
   transition,
 } from "@baton/core";
-import { type Db, hashToken, newId, newToken, type Sql } from "@baton/db";
+import { type Db, hashPassword, hashToken, newId, newToken, type Sql } from "@baton/db";
 
 export class ApiError extends Error {
   constructor(
@@ -46,6 +48,8 @@ const SUMMARY_SELECT = `
   LEFT JOIN leases l ON l.issue_id = i.id`;
 
 const PRIORITY_ORDER = `array_position(ARRAY[${PRIORITIES.map((p) => `'${p}'`).join(",")}], i.priority)`;
+
+const INVITE_DAYS = 7;
 
 export type ServiceOptions = { leaseTtlSeconds: number; publish: (event: LiveEvent) => void };
 
@@ -582,6 +586,88 @@ export function createService(db: Db, { leaseTtlSeconds, publish }: ServiceOptio
         [email],
       );
       return member ?? null;
+    },
+
+    async listMembers() {
+      return db.query<HumanMember>(
+        "SELECT id, name, kind, email, created_at FROM members WHERE kind = 'human' ORDER BY created_at, id",
+      );
+    },
+
+    /** Pending means not accepted, not revoked and not expired. */
+    async listInvites() {
+      return db.query<Invite>(
+        `SELECT i.id, i.email, ${MEMBER_JSON("m")} AS invited_by, i.expires_at, i.created_at
+         FROM invites i JOIN members m ON m.id = i.invited_by
+         WHERE i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > now()
+         ORDER BY i.created_at DESC, i.id`,
+      );
+    },
+
+    async createInvite(inviter: Principal, email: string) {
+      const [member] = await db.query("SELECT 1 FROM members WHERE lower(email) = $1", [email]);
+      if (member) {
+        throw new ApiError(409, "already_member", `${email} is already a member`);
+      }
+      const id = newId("inv");
+      const token = newToken("inv");
+      // A new invite replaces an open one for the same email, so a lost link can be reissued.
+      const created = await db.tx(async (sql) => {
+        await sql.query(
+          `UPDATE invites SET revoked_at = now()
+           WHERE email = $1 AND accepted_at IS NULL AND revoked_at IS NULL`,
+          [email],
+        );
+        const [row] = await sql.query<{ expires_at: string; created_at: string }>(
+          `INSERT INTO invites (id, email, token_hash, invited_by, expires_at)
+           VALUES ($1, $2, $3, $4, now() + make_interval(days => $5))
+           RETURNING expires_at, created_at`,
+          [id, email, hashToken(token), inviter.id, INVITE_DAYS],
+        );
+        return row!;
+      });
+      return {
+        id,
+        email,
+        invited_by: { id: inviter.id, name: inviter.name, kind: inviter.kind },
+        ...created,
+        token,
+      };
+    },
+
+    async revokeInvite(id: string) {
+      const rows = await db.query(
+        `UPDATE invites SET revoked_at = now()
+         WHERE id = $1 AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > now()
+         RETURNING id`,
+        [id],
+      );
+      if (!rows.length) throw new ApiError(404, "not_found", `Invite ${id} is not pending`);
+    },
+
+    /** Consumes the invite and creates the human member in one transaction, so a token works once. */
+    async acceptInvite(req: { token: string; name: string; password: string }) {
+      const bad = () =>
+        new ApiError(400, "invalid_invite", "This invite is invalid or has expired");
+      return db.tx(async (sql) => {
+        const [invite] = await sql.query<{ id: string; email: string }>(
+          `UPDATE invites SET accepted_at = now()
+           WHERE token_hash = $1 AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > now()
+           RETURNING id, email`,
+          [hashToken(req.token)],
+        );
+        if (!invite) throw bad();
+        const [existing] = await sql.query("SELECT 1 FROM members WHERE lower(email) = $1", [
+          invite.email,
+        ]);
+        if (existing) throw bad();
+        const memberId = newId("mem");
+        await sql.query(
+          "INSERT INTO members (id, kind, name, email, password_hash) VALUES ($1, 'human', $2, $3, $4)",
+          [memberId, req.name, invite.email, hashPassword(req.password)],
+        );
+        return memberId;
+      });
     },
 
     async listAgents() {

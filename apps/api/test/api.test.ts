@@ -309,3 +309,102 @@ describe("mcp", () => {
     expect(result.issue.id).toBe("ENG-2");
   });
 });
+
+describe("invites", () => {
+  const invite = (email: string, headers: Record<string, string> = asHuman()) =>
+    app.inject({ method: "POST", url: "/v1/invites", headers, payload: { email } });
+  const accept = (token: string, name = "New Person") =>
+    app.inject({
+      method: "POST",
+      url: "/v1/invites/accept",
+      payload: { token, name, password: "correct horse" },
+    });
+
+  it("creates a one-time invite that lists as pending", async () => {
+    const res = await invite("Teammate@Example.com");
+    expect(res.statusCode).toBe(201);
+    expect(res.json().token).toMatch(/^inv_/);
+    const list = (await app.inject({ url: "/v1/invites", headers: asHuman() })).json();
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ email: "teammate@example.com" });
+    expect(list[0].token).toBeUndefined();
+    expect(JSON.stringify(await db.query("SELECT * FROM invites"))).not.toContain(res.json().token);
+  });
+
+  it("accepts a token once, creates a human and signs them in", async () => {
+    const { token } = (await invite("new@example.com")).json();
+    const res = await accept(token);
+    expect(res.statusCode).toBe(201);
+    expect(res.json()).toMatchObject({ name: "New Person", kind: "human" });
+    const session = res.headers["set-cookie"] as string;
+    const me = await app.inject({ url: "/v1/me", headers: { cookie: session } });
+    expect(me.json().name).toBe("New Person");
+    const login = await app.inject({
+      method: "POST",
+      url: "/v1/session",
+      payload: { email: "new@example.com", password: "correct horse" },
+    });
+    expect(login.statusCode).toBe(200);
+
+    expect((await accept(token)).statusCode).toBe(400);
+    const list = (await app.inject({ url: "/v1/invites", headers: asHuman() })).json();
+    expect(list).toHaveLength(0);
+    const members = (await app.inject({ url: "/v1/members", headers: { cookie: session } })).json();
+    expect(members.map((m: { email: string }) => m.email)).toContain("new@example.com");
+  });
+
+  it("rejects unknown, revoked and expired tokens", async () => {
+    expect((await accept("inv_nope")).statusCode).toBe(400);
+
+    const revoked = (await invite("a@example.com")).json();
+    const del = await app.inject({
+      method: "DELETE",
+      url: `/v1/invites/${revoked.id}`,
+      headers: asHuman(),
+    });
+    expect(del.statusCode).toBe(204);
+    expect((await accept(revoked.token)).statusCode).toBe(400);
+
+    const expired = (await invite("b@example.com")).json();
+    await db.query("UPDATE invites SET expires_at = now() - interval '1 second'");
+    expect((await accept(expired.token)).statusCode).toBe(400);
+    const list = (await app.inject({ url: "/v1/invites", headers: asHuman() })).json();
+    expect(list).toHaveLength(0);
+  });
+
+  it("rejects emails that already belong to a member", async () => {
+    const res = await invite("admin@baton.local");
+    expect(res.statusCode).toBe(409);
+    expect(res.json().error.code).toBe("already_member");
+  });
+
+  it("replaces an open invite for the same email", async () => {
+    const first = (await invite("c@example.com")).json();
+    const second = (await invite("c@example.com")).json();
+    expect((await accept(first.token)).statusCode).toBe(400);
+    expect((await accept(second.token)).statusCode).toBe(201);
+  });
+
+  it("validates the accept body", async () => {
+    const { token } = (await invite("d@example.com")).json();
+    const res = await app.inject({
+      method: "POST",
+      url: "/v1/invites/accept",
+      payload: { token, name: "D", password: "short" },
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it("is closed to agents and anonymous callers", async () => {
+    const { id } = (await invite("e@example.com")).json();
+    expect((await invite("f@example.com", asAgent())).statusCode).toBe(403);
+    for (const [method, url] of [
+      ["GET", "/v1/invites"],
+      ["GET", "/v1/members"],
+      ["DELETE", `/v1/invites/${id}`],
+    ] as const) {
+      expect((await app.inject({ method, url, headers: asAgent() })).statusCode).toBe(403);
+      expect((await app.inject({ method, url })).statusCode).toBe(401);
+    }
+  });
+});
