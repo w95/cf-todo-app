@@ -92,3 +92,13 @@ export const newAgent = z.object({
   name: z.string().trim().min(1).max(80),
   capabilities: capabilities.default([]),
 });
+
+export const newInvite = z.object({
+  email: z.string().trim().toLowerCase().max(254).pipe(z.email()),
+});
+
+export const acceptInvite = z.object({
+  token: z.string().min(1),
+  name: z.string().trim().min(1).max(80),
+  password: z.string().min(8).max(200),
+});

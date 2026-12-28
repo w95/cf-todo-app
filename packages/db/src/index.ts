@@ -99,7 +99,7 @@ export function newId(prefix: string): string {
   return `${prefix}_${randomBytes(9).toString("base64url")}`;
 }
 
-export function newToken(prefix: "bat" | "lse"): string {
+export function newToken(prefix: "bat" | "lse" | "inv"): string {
   return `${prefix}_${randomBytes(24).toString("base64url")}`;
 }
 
