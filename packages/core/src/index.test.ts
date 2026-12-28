@@ -36,3 +36,22 @@ describe("actionBetween", () => {
     expect(actionBetween("ready", "in_progress", "human")).toBeUndefined();
   });
 });
+
+describe("needs_human", () => {
+  it("is entered by the agent and left by a human decision", () => {
+    expect(transition("in_progress", "request_approval", "agent")).toEqual({
+      ok: true,
+      to: "needs_human",
+    });
+    expect(transition("needs_human", "approve_gate", "human")).toEqual({
+      ok: true,
+      to: "in_progress",
+    });
+    expect(transition("needs_human", "reject_gate", "human")).toEqual({ ok: true, to: "ready" });
+    expect(transition("needs_human", "claim", "agent").ok).toBe(false);
+  });
+
+  it("offers humans only cancel from the menu", () => {
+    expect(availableActions("needs_human", "human")).toEqual(["cancel"]);
+  });
+});

@@ -4,6 +4,7 @@ const STATE_COLORS: Record<IssueState, string> = {
   backlog: "#8a8f98",
   ready: "#e2e2e2",
   in_progress: "#f2c94c",
+  needs_human: "#f2994a",
   in_review: "#5e6ad2",
   done: "#4cb782",
   canceled: "#6b6f76",
@@ -12,9 +13,15 @@ const STATE_COLORS: Record<IssueState, string> = {
 /** Linear-style ring: dashed for backlog, filling up as work advances. */
 export function StateIcon({ state, size = 14 }: { state: IssueState; size?: number }) {
   const color = STATE_COLORS[state];
-  const fill = { backlog: 0, ready: 0, in_progress: 0.5, in_review: 0.75, done: 1, canceled: 1 }[
-    state
-  ];
+  const fill = {
+    backlog: 0,
+    ready: 0,
+    in_progress: 0.5,
+    needs_human: 0.5,
+    in_review: 0.75,
+    done: 1,
+    canceled: 1,
+  }[state];
   return (
     <svg width={size} height={size} viewBox="0 0 14 14" aria-hidden="true" className="shrink-0">
       <circle

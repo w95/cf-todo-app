@@ -3,7 +3,9 @@ import {
   type ArtifactKind,
   type Claim,
   type Comment,
+  type Gate,
   type HumanMember,
+  type InboxGate,
   type Invite,
   type IssueAction,
   type IssueDetail,
@@ -54,6 +56,11 @@ const PRIORITY_ORDER = `array_position(ARRAY[${PRIORITIES.map((p) => `'${p}'`).j
 /** A blocker stays open until it is Done or Canceled. In review still blocks. */
 const OPEN_BLOCKER = "b.state NOT IN ('done', 'canceled')";
 
+const GATE_SELECT = `
+  SELECT g.id, g.run_id, g.issue_id, g.question, g.context, g.status, g.decided_at, g.comment, g.created_at,
+         CASE WHEN d.id IS NULL THEN NULL ELSE ${MEMBER_JSON("d")} END AS decided_by
+  FROM gates g LEFT JOIN members d ON d.id = g.decided_by`;
+
 const INVITE_DAYS = 7;
 
 export type ServiceOptions = { leaseTtlSeconds: number; publish: (event: LiveEvent) => void };
@@ -96,7 +103,8 @@ export function createService(db: Db, { leaseTtlSeconds, publish }: ServiceOptio
           : `Cannot ${action.replace("_", " ")} an issue that is ${issue.state.replace("_", " ")}`,
       );
     }
-    const keepsAssignee = result.to === "in_progress" || result.to === "in_review";
+    const keepsAssignee =
+      result.to === "in_progress" || result.to === "needs_human" || result.to === "in_review";
     await sql.query(
       `UPDATE issues SET state = $2, updated_at = now() ${keepsAssignee ? "" : ", assignee_id = NULL"} WHERE id = $1`,
       [issueId, result.to],
@@ -145,11 +153,15 @@ export function createService(db: Db, { leaseTtlSeconds, publish }: ServiceOptio
     return id;
   }
 
+  /** A run waiting on a human keeps its lease for as long as the gate is pending. */
+  const PENDING_GATE = `EXISTS (SELECT 1 FROM gates g WHERE g.run_id = leases.run_id AND g.status = 'pending')`;
+
   /** Checks the lease for a run write and locks it. Expired or foreign leases are rejected. */
   async function holdLease(sql: Sql, agent: Principal, runId: string, leaseToken: string) {
     const [lease] = await sql.query<{ issue_id: string }>(
       `SELECT issue_id FROM leases
-       WHERE run_id = $1 AND token = $2 AND agent_id = $3 AND expires_at > now() FOR UPDATE`,
+       WHERE run_id = $1 AND token = $2 AND agent_id = $3
+         AND (expires_at > now() OR ${PENDING_GATE}) FOR UPDATE`,
       [runId, leaseToken, agent.id],
     );
     if (!lease) {
@@ -178,40 +190,42 @@ export function createService(db: Db, { leaseTtlSeconds, publish }: ServiceOptio
       [id],
     );
     if (!issue) throw new ApiError(404, "not_found", `Issue ${id} does not exist`);
-    const [comments, runs, artifacts, timeline, subIssues, blockedBy, blocks] = await Promise.all([
-      sql.query<Comment>(
-        `SELECT c.id, ${MEMBER_JSON("m")} AS author, c.run_id, c.body, c.created_at
+    const [comments, runs, artifacts, gates, timeline, subIssues, blockedBy, blocks] =
+      await Promise.all([
+        sql.query<Comment>(
+          `SELECT c.id, ${MEMBER_JSON("m")} AS author, c.run_id, c.body, c.created_at
          FROM comments c JOIN members m ON m.id = c.author_id WHERE c.issue_id = $1 ORDER BY c.created_at`,
-        [id],
-      ),
-      sql.query<Omit<Run, "artifacts">>(
-        `SELECT r.id, r.issue_id, ${MEMBER_JSON("m")} AS agent, r.status, r.progress, r.summary,
+          [id],
+        ),
+        sql.query<Omit<Run, "artifacts">>(
+          `SELECT r.id, r.issue_id, ${MEMBER_JSON("m")} AS agent, r.status, r.progress, r.summary,
                 r.tokens::int AS tokens, r.cost_usd::float8 AS cost_usd, r.started_at, r.ended_at
          FROM runs r JOIN members m ON m.id = r.agent_id WHERE r.issue_id = $1 ORDER BY r.started_at DESC`,
-        [id],
-      ),
-      sql.query<Artifact & { run_id: string }>(
-        "SELECT id, run_id, kind, title, url, created_at FROM artifacts WHERE issue_id = $1 ORDER BY created_at",
-        [id],
-      ),
-      sql.query<TimelineEvent>(
-        `SELECT e.id::int AS id, e.type, CASE WHEN m.id IS NULL THEN NULL ELSE ${MEMBER_JSON("m")} END AS actor,
+          [id],
+        ),
+        sql.query<Artifact & { run_id: string }>(
+          "SELECT id, run_id, kind, title, url, created_at FROM artifacts WHERE issue_id = $1 ORDER BY created_at",
+          [id],
+        ),
+        sql.query<Gate>(`${GATE_SELECT} WHERE g.issue_id = $1 ORDER BY g.created_at, g.id`, [id]),
+        sql.query<TimelineEvent>(
+          `SELECT e.id::int AS id, e.type, CASE WHEN m.id IS NULL THEN NULL ELSE ${MEMBER_JSON("m")} END AS actor,
                 e.run_id, e.data, e.created_at
          FROM events e LEFT JOIN members m ON m.id = e.actor_id WHERE e.issue_id = $1 ORDER BY e.id`,
-        [id],
-      ),
-      sql.query<IssueSummary>(`${SUMMARY_SELECT} WHERE i.parent_id = $1 ORDER BY i.number`, [id]),
-      sql.query<IssueLink>(
-        `SELECT b.id, b.title, b.state FROM issue_dependencies d
+          [id],
+        ),
+        sql.query<IssueSummary>(`${SUMMARY_SELECT} WHERE i.parent_id = $1 ORDER BY i.number`, [id]),
+        sql.query<IssueLink>(
+          `SELECT b.id, b.title, b.state FROM issue_dependencies d
          JOIN issues b ON b.id = d.blocked_by_id WHERE d.issue_id = $1 ORDER BY b.team_id, b.number`,
-        [id],
-      ),
-      sql.query<IssueLink>(
-        `SELECT b.id, b.title, b.state FROM issue_dependencies d
+          [id],
+        ),
+        sql.query<IssueLink>(
+          `SELECT b.id, b.title, b.state FROM issue_dependencies d
          JOIN issues b ON b.id = d.issue_id WHERE d.blocked_by_id = $1 ORDER BY b.team_id, b.number`,
-        [id],
-      ),
-    ]);
+          [id],
+        ),
+      ]);
     return {
       ...issue,
       comments,
@@ -219,6 +233,7 @@ export function createService(db: Db, { leaseTtlSeconds, publish }: ServiceOptio
         ...r,
         artifacts: artifacts.filter((a) => a.run_id === r.id).map(({ run_id: _, ...a }) => a),
       })),
+      gates,
       timeline,
       sub_issues: subIssues,
       blocked_by: blockedBy,
@@ -298,7 +313,8 @@ export function createService(db: Db, { leaseTtlSeconds, publish }: ServiceOptio
   async function expireLeases(): Promise<number> {
     const expired = await db.tx(async (sql) => {
       const rows = await sql.query<{ issue_id: string; run_id: string; agent_id: string }>(
-        "SELECT issue_id, run_id, agent_id FROM leases WHERE expires_at <= now() FOR UPDATE SKIP LOCKED",
+        `SELECT issue_id, run_id, agent_id FROM leases
+         WHERE expires_at <= now() AND NOT ${PENDING_GATE} FOR UPDATE SKIP LOCKED`,
       );
       for (const lease of rows) {
         await endRun(sql, lease.run_id, "expired");
@@ -323,6 +339,14 @@ export function createService(db: Db, { leaseTtlSeconds, publish }: ServiceOptio
     });
     for (const lease of expired) publish({ type: "lease.expired", issue_id: lease.issue_id });
     return expired.length;
+  }
+
+  async function latestGate(runId: string, sql: Sql = db): Promise<Gate | null> {
+    const [gate] = await sql.query<Gate>(
+      `${GATE_SELECT} WHERE g.run_id = $1 ORDER BY g.created_at DESC, g.id DESC LIMIT 1`,
+      [runId],
+    );
+    return gate ?? null;
   }
 
   async function mutate<T>(issueId: string | null, type: string, fn: (sql: Sql) => Promise<T>) {
@@ -461,6 +485,14 @@ export function createService(db: Db, { leaseTtlSeconds, publish }: ServiceOptio
       req: { lease_token: string; progress?: string; tokens?: number; cost_usd?: number },
     ) {
       const result = await db.tx(async (sql) => {
+        // A rejected gate ends the run and its lease. Tell the agent why instead of a bare lease error.
+        const [ended] = await sql.query<{ issue_id: string }>(
+          `SELECT r.issue_id FROM runs r
+           WHERE r.id = $1 AND r.agent_id = $2 AND r.status <> 'active'
+             AND EXISTS (SELECT 1 FROM gates g WHERE g.run_id = r.id AND g.status = 'rejected')`,
+          [runId, agent.id],
+        );
+        if (ended) return { ended: true as const, issueId: ended.issue_id };
         const issueId = await holdLease(sql, agent, runId, req.lease_token);
         const [lease] = await sql.query<{ expires_at: string }>(
           "UPDATE leases SET expires_at = now() + make_interval(secs => $2) WHERE run_id = $1 RETURNING expires_at",
@@ -485,10 +517,16 @@ export function createService(db: Db, { leaseTtlSeconds, publish }: ServiceOptio
             data: { progress: req.progress },
           });
         }
-        return { issueId, expires_at: lease!.expires_at };
+        return { ended: false as const, issueId, expires_at: lease!.expires_at };
       });
+      const gate = await latestGate(runId);
+      if (result.ended) return { run_ended: true, gate };
       publish({ type: "run.heartbeat", issue_id: result.issueId });
-      return { lease: { token: req.lease_token, expires_at: result.expires_at } };
+      return {
+        run_ended: false,
+        lease: { token: req.lease_token, expires_at: result.expires_at },
+        gate,
+      };
     },
 
     async addRunComment(
@@ -638,6 +676,123 @@ export function createService(db: Db, { leaseTtlSeconds, publish }: ServiceOptio
     },
 
     /**
+     * Opens a gate: the run pauses and the issue moves to Needs Human until a human decides.
+     * A retry with the same idempotency_key returns the gate it opened the first time.
+     */
+    async requestApproval(
+      agent: Principal,
+      runId: string,
+      req: { lease_token: string; question: string; context?: string; idempotency_key?: string },
+    ): Promise<Gate> {
+      const result = await db.tx(async (sql) => {
+        const issueId = await holdLease(sql, agent, runId, req.lease_token);
+        if (req.idempotency_key) {
+          const [existing] = await sql.query<Gate>(
+            `${GATE_SELECT} WHERE g.run_id = $1 AND g.idempotency_key = $2`,
+            [runId, req.idempotency_key],
+          );
+          if (existing) return { gate: existing, opened: false };
+        }
+        await moveIssue(sql, issueId, "request_approval", agent, { run: runId });
+        const id = newId("gate");
+        await sql.query(
+          `INSERT INTO gates (id, run_id, issue_id, question, context, idempotency_key)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [id, runId, issueId, req.question, req.context ?? "", req.idempotency_key ?? null],
+        );
+        await logEvent(sql, {
+          issue: issueId,
+          actor: agent.id,
+          run: runId,
+          type: "gate.opened",
+          data: { gate_id: id, question: req.question },
+        });
+        return { gate: (await latestGate(runId, sql))!, opened: true };
+      });
+      if (result.opened) {
+        publish({ type: "gate.opened", issue_id: result.gate.issue_id });
+        publish({ type: "issue.state_changed", issue_id: result.gate.issue_id });
+      }
+      return result.gate;
+    },
+
+    /** Pending gates whose run is still waiting, oldest first. */
+    async listGates(): Promise<InboxGate[]> {
+      return db.query<InboxGate>(
+        `SELECT g.id, g.run_id, g.issue_id, g.question, g.context, g.status, g.decided_at, g.comment,
+                g.created_at, NULL AS decided_by, i.title AS issue_title, ${MEMBER_JSON("a")} AS agent
+         FROM gates g
+         JOIN issues i ON i.id = g.issue_id
+         JOIN runs r ON r.id = g.run_id AND r.status = 'active'
+         JOIN members a ON a.id = r.agent_id
+         WHERE g.status = 'pending' ORDER BY g.created_at, g.id`,
+      );
+    },
+
+    /**
+     * Approve resumes the run. Reject ends it and returns the issue to Ready.
+     * Any workspace member may decide, once.
+     */
+    async decideGate(
+      actor: Principal,
+      gateId: string,
+      decision: "approved" | "rejected",
+      comment?: string,
+    ): Promise<Gate> {
+      const gate = await db.tx(async (sql) => {
+        const [locked] = await sql.query<{ run_id: string; issue_id: string; status: string }>(
+          "SELECT run_id, issue_id, status FROM gates WHERE id = $1 FOR UPDATE",
+          [gateId],
+        );
+        if (!locked) throw new ApiError(404, "not_found", `Gate ${gateId} does not exist`);
+        if (locked.status !== "pending") {
+          throw new ApiError(409, "gate_decided", `Gate ${gateId} is already ${locked.status}`);
+        }
+        const [lease] = await sql.query("SELECT 1 FROM leases WHERE run_id = $1 FOR UPDATE", [
+          locked.run_id,
+        ]);
+        if (!lease) {
+          throw new ApiError(409, "run_ended", "The run behind this gate has already ended");
+        }
+        await sql.query(
+          "UPDATE gates SET status = $2, decided_by = $3, decided_at = now(), comment = $4 WHERE id = $1",
+          [gateId, decision, actor.id, comment ?? null],
+        );
+        const approved = decision === "approved";
+        if (approved) {
+          // Give the agent a full lease window to notice the decision and carry on.
+          await sql.query(
+            "UPDATE leases SET expires_at = now() + make_interval(secs => $2) WHERE run_id = $1",
+            [locked.run_id, leaseTtlSeconds],
+          );
+        } else {
+          await endRun(
+            sql,
+            locked.run_id,
+            "released",
+            `Approval rejected by ${actor.name}${comment ? `: ${comment}` : ""}`,
+          );
+        }
+        await moveIssue(sql, locked.issue_id, approved ? "approve_gate" : "reject_gate", actor, {
+          run: locked.run_id,
+          data: { gate_id: gateId },
+        });
+        await logEvent(sql, {
+          issue: locked.issue_id,
+          actor: actor.id,
+          run: locked.run_id,
+          type: "gate.decided",
+          data: { gate_id: gateId, decision, comment: comment ?? null },
+        });
+        const [decided] = await sql.query<Gate>(`${GATE_SELECT} WHERE g.id = $1`, [gateId]);
+        return decided!;
+      });
+      publish({ type: "gate.decided", issue_id: gate.issue_id });
+      publish({ type: "issue.state_changed", issue_id: gate.issue_id });
+      return gate;
+    },
+
+    /**
      * A context pack: the issue plus as much history as fits in `budget` tokens, newest first.
      * Every item names its author so agents can tell human instructions from other agents' output.
      */
@@ -677,6 +832,16 @@ export function createService(db: Db, { leaseTtlSeconds, publish }: ServiceOptio
               },
             ]
           : []),
+        ...issue.gates.toReversed().map((g) => ({
+          kind: "approval" as const,
+          author:
+            g.decided_by ?? issue.runs.find((r) => r.id === g.run_id)?.agent ?? issue.created_by,
+          text:
+            g.status === "pending"
+              ? `Approval requested, waiting for a human: ${g.question}`
+              : `Approval ${g.status} for: ${g.question}${g.comment ? `\nComment: ${g.comment}` : ""}`,
+          at: g.decided_at ?? g.created_at,
+        })),
         ...issue.comments.toReversed().map((c) => ({
           kind: "comment" as const,
           author: c.author,
@@ -861,7 +1026,7 @@ export function createService(db: Db, { leaseTtlSeconds, publish }: ServiceOptio
 export type Service = ReturnType<typeof createService>;
 
 type ContextItem = {
-  kind: "issue" | "parent_issue" | "blockers" | "comment" | "previous_run";
+  kind: "issue" | "parent_issue" | "blockers" | "approval" | "comment" | "previous_run";
   author: Member;
   text: string;
   at?: string;

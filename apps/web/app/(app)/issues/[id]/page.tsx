@@ -3,6 +3,7 @@
 import {
   ACTION_LABELS,
   availableActions,
+  type Gate,
   type IssueAction,
   type IssueDetail,
   type IssueLink,
@@ -99,12 +100,18 @@ export default function IssuePage() {
   const activity = [
     // A claim already shows as "moved Ready → In Progress", so its run.started twin adds nothing.
     ...issue.timeline
-      .filter((e) => e.type !== "run.started")
+      .filter((e) => e.type !== "run.started" && !e.type.startsWith("gate."))
       .map((e) => ({
         at: e.created_at,
         key: `e${e.id}`,
         node: <EventRow event={e} />,
       })),
+    // A gate shows as one card that carries its question and, later, the decision.
+    ...issue.gates.map((g) => ({
+      at: g.created_at,
+      key: g.id,
+      node: <GateCard gate={g} />,
+    })),
     ...issue.comments.map((c) => ({
       at: c.created_at,
       key: c.id,
@@ -475,6 +482,44 @@ function EventRow({ event }: { event: TimelineEvent }) {
       <span className="font-medium text-zinc-400">{event.actor?.name ?? "Baton"}</span>
       <span className="min-w-0 truncate">{describe(event)}</span>
       <span className="ml-auto shrink-0">{timeAgo(event.created_at)}</span>
+    </div>
+  );
+}
+
+function GateCard({ gate }: { gate: Gate }) {
+  const tone =
+    gate.status === "pending"
+      ? "border-amber-400/30 bg-amber-400/[0.05]"
+      : gate.status === "approved"
+        ? "border-emerald-400/20 bg-emerald-400/[0.04]"
+        : "border-red-400/20 bg-red-400/[0.04]";
+  return (
+    <div className={`rounded-lg border p-3 ${tone}`}>
+      <div className="mb-1.5 flex items-center gap-2 text-[12px]">
+        <span className="font-medium">Approval requested</span>
+        <span className="text-zinc-400">
+          {gate.status === "pending" ? "waiting for a human" : gate.status}
+        </span>
+        <span className="ml-auto text-zinc-500">{timeAgo(gate.created_at)}</span>
+      </div>
+      <p className="whitespace-pre-wrap text-[13px] text-zinc-200">{gate.question}</p>
+      {gate.context && (
+        <p className="mt-1.5 whitespace-pre-wrap text-[12px] text-zinc-400">{gate.context}</p>
+      )}
+      {gate.status === "pending" ? (
+        <Link
+          href="/inbox"
+          className="mt-2 inline-block text-[12px] text-indigo-300 hover:underline"
+        >
+          Decide in the inbox
+        </Link>
+      ) : (
+        <p className="mt-2 text-[12px] text-zinc-400">
+          {gate.status === "approved" ? "Approved" : "Rejected"} by {gate.decided_by?.name}{" "}
+          {gate.decided_at && timeAgo(gate.decided_at)}
+          {gate.comment && <span className="text-zinc-300"> · {gate.comment}</span>}
+        </p>
+      )}
     </div>
   );
 }

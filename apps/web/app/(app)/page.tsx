@@ -18,6 +18,7 @@ import { timeAgo } from "@/lib/format";
 import { useHotkeys } from "@/lib/hotkeys";
 
 const LIST_ORDER: IssueState[] = [
+  "needs_human",
   "in_review",
   "in_progress",
   "ready",
@@ -25,7 +26,14 @@ const LIST_ORDER: IssueState[] = [
   "done",
   "canceled",
 ];
-const BOARD_ORDER: IssueState[] = ["backlog", "ready", "in_progress", "in_review", "done"];
+const BOARD_ORDER: IssueState[] = [
+  "backlog",
+  "ready",
+  "in_progress",
+  "needs_human",
+  "in_review",
+  "done",
+];
 
 export default function IssuesPage() {
   return (
