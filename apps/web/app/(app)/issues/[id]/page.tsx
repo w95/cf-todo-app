@@ -5,6 +5,7 @@ import {
   availableActions,
   type IssueAction,
   type IssueDetail,
+  type IssueLink,
   type IssuePatch,
   PRIORITIES,
   PRIORITY_LABELS,
@@ -210,6 +211,16 @@ export default function IssuePage() {
                 ))}
               </Section>
             )}
+            {issue.blocked_by.length > 0 && (
+              <Section title="Blocked by">
+                <LinkList issues={issue.blocked_by} />
+              </Section>
+            )}
+            {issue.blocks.length > 0 && (
+              <Section title="Blocks">
+                <LinkList issues={issue.blocks} />
+              </Section>
+            )}
             <Section title="Activity">
               <div className="space-y-3">
                 {activity.map((a) => (
@@ -325,6 +336,20 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
+function LinkList({ issues }: { issues: IssueLink[] }) {
+  return issues.map((i) => (
+    <Link
+      key={i.id}
+      href={`/issues/${i.id}`}
+      className="flex items-center gap-2 rounded px-1 py-1.5 text-[13px] hover:bg-white/[0.03]"
+    >
+      <StateIcon state={i.state} />
+      <span className="text-zinc-500">{i.id}</span>
+      {i.title}
+    </Link>
+  ));
+}
+
 function Property({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="flex min-h-8 items-center">
@@ -421,6 +446,16 @@ function describe(e: TimelineEvent): ReactNode {
           created sub-issue{" "}
           <Link href={`/issues/${d.id}`} className="text-indigo-300 hover:underline">
             {d.id}
+          </Link>
+        </>
+      );
+    case "dependency.added":
+    case "dependency.removed":
+      return (
+        <>
+          {e.type === "dependency.added" ? "added" : "removed"} blocker{" "}
+          <Link href={`/issues/${d.blocked_by_id}`} className="text-indigo-300 hover:underline">
+            {d.blocked_by_id}
           </Link>
         </>
       );

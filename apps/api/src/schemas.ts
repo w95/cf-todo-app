@@ -76,6 +76,10 @@ export const artifactBody = z.object({
 
 export const subIssueBody = z.object({ lease_token: leaseToken, ...issueFields });
 
+export const dependencyBody = z.object({ blocked_by_id: z.string().min(1) });
+
+export const runDependencyBody = z.object({ lease_token: leaseToken, ...dependencyBody.shape });
+
 export const submitBody = z.object({
   lease_token: leaseToken,
   summary: z.string().trim().min(1).max(20_000),

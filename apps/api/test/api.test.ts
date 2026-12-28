@@ -408,3 +408,128 @@ describe("invites", () => {
     }
   });
 });
+
+describe("dependencies", () => {
+  const dep = (id: string, blocker: string, headers = asHuman()) =>
+    app.inject({
+      method: "POST",
+      url: `/v1/issues/${id}/dependencies`,
+      headers,
+      payload: { blocked_by_id: blocker },
+    });
+  const mcp = async (name: string, args: object) => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/mcp",
+      headers: { ...asAgent(), accept: "application/json, text/event-stream" },
+      payload: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
+    });
+    return res.json().result as { isError?: boolean; content: { text: string }[] };
+  };
+  const act = (id: string, action: string) =>
+    app.inject({ method: "POST", url: `/v1/issues/${id}/actions/${action}`, headers: asHuman() });
+
+  it("rejects self-dependencies and cycles", async () => {
+    expect((await dep("ENG-1", "ENG-1")).statusCode).toBe(422);
+    expect((await dep("ENG-1", "ENG-2")).statusCode).toBe(200);
+    expect((await dep("ENG-2", "ENG-4")).statusCode).toBe(200);
+    const direct = await dep("ENG-2", "ENG-1");
+    expect(direct.statusCode).toBe(422);
+    expect(direct.json().error.code).toBe("dependency_cycle");
+    expect((await dep("ENG-4", "ENG-1")).json().error.code).toBe("dependency_cycle");
+  });
+
+  it("rejects cycles and self-dependencies over MCP", async () => {
+    const { run_id, lease } = (await claim()).json();
+    const args = { run_id, lease_token: lease.token };
+    const self = await mcp("add_dependency", { ...args, blocked_by_id: "ENG-2" });
+    expect(self.isError).toBe(true);
+    expect(self.content[0]!.text).toContain("self_dependency");
+    await dep("ENG-4", "ENG-2");
+    const cycle = await mcp("add_dependency", { ...args, blocked_by_id: "ENG-4" });
+    expect(cycle.isError).toBe(true);
+    expect(cycle.content[0]!.text).toContain("dependency_cycle");
+  });
+
+  it("adds and removes dependencies and shows both directions", async () => {
+    const added = (await dep("ENG-1", "ENG-2")).json();
+    expect(added.blocked_by).toEqual([expect.objectContaining({ id: "ENG-2" })]);
+    const blocker = (await app.inject({ url: "/v1/issues/ENG-2", headers: asHuman() })).json();
+    expect(blocker.blocks).toEqual([expect.objectContaining({ id: "ENG-1" })]);
+
+    const removed = await app.inject({
+      method: "DELETE",
+      url: "/v1/issues/ENG-1/dependencies/ENG-2",
+      headers: asHuman(),
+    });
+    expect(removed.json().blocked_by).toEqual([]);
+    expect(
+      (
+        await app.inject({
+          method: "DELETE",
+          url: "/v1/issues/ENG-1/dependencies/ENG-2",
+          headers: asHuman(),
+        })
+      ).statusCode,
+    ).toBe(404);
+  });
+
+  it("adds and removes dependencies through MCP for the held issue", async () => {
+    const { run_id, lease } = (await claim()).json();
+    const args = { run_id, lease_token: lease.token, blocked_by_id: "ENG-4" };
+    const added = await mcp("add_dependency", args);
+    expect(JSON.parse(added.content[0]!.text).blocked_by[0].id).toBe("ENG-4");
+    const removed = await mcp("remove_dependency", args);
+    expect(JSON.parse(removed.content[0]!.text).blocked_by).toEqual([]);
+  });
+
+  it("skips ready issues with an open blocker, including one in review", async () => {
+    // ENG-2 is the top ready issue. Block it by ENG-1, which is ready too.
+    await dep("ENG-2", "ENG-1");
+    const first = await claim();
+    expect(first.json().issue.id).toBe("ENG-1");
+    // ENG-1 goes to review and still blocks ENG-2.
+    await app.inject({
+      method: "POST",
+      url: `/v1/runs/${first.json().run_id}/submit`,
+      headers: asAgent(),
+      payload: { lease_token: first.json().lease.token, summary: "Done" },
+    });
+    expect((await claim()).statusCode).toBe(204);
+    const viaMcp = await mcp("claim_next_issue", { team: "ENG" });
+    expect(JSON.parse(viaMcp.content[0]!.text)).toEqual({ claimed: false });
+  });
+
+  for (const [action, name] of [
+    ["accept", "Done"],
+    ["cancel", "Canceled"],
+  ] as const) {
+    it(`unblocks the dependent when the last blocker is ${name}`, async () => {
+      await dep("ENG-2", "ENG-1");
+      await dep("ENG-2", "ENG-4");
+      const first = (await claim()).json();
+      expect(first.issue.id).toBe("ENG-1");
+      await app.inject({
+        method: "POST",
+        url: `/v1/runs/${first.run_id}/submit`,
+        headers: asAgent(),
+        payload: { lease_token: first.lease.token, summary: "Done" },
+      });
+      await act("ENG-1", action === "accept" ? "accept" : "cancel");
+      // ENG-4 is still open.
+      expect((await claim()).statusCode).toBe(204);
+      await act("ENG-4", "cancel");
+      expect((await claim()).json().issue.id).toBe("ENG-2");
+    });
+  }
+
+  it("lists open blockers in the context pack and omits resolved ones", async () => {
+    await dep("ENG-2", "ENG-1");
+    await dep("ENG-2", "ENG-4");
+    await act("ENG-4", "cancel");
+    const pack = (await app.inject({ url: "/v1/issues/ENG-2/context", headers: asAgent() })).json();
+    const item = pack.items.find((i: { kind: string }) => i.kind === "blockers");
+    expect(item.text).toContain("ENG-1");
+    expect(item.text).not.toContain("ENG-4");
+  });
+});

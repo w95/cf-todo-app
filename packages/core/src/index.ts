@@ -167,6 +167,9 @@ export type TimelineEvent = {
   created_at: string;
 };
 
+/** The other end of a dependency: enough to render a link and tell whether it still blocks. */
+export type IssueLink = { id: string; title: string; state: IssueState };
+
 export type IssueDetail = IssueSummary & {
   description: string;
   acceptance_criteria: string[];
@@ -175,6 +178,8 @@ export type IssueDetail = IssueSummary & {
   runs: Run[];
   timeline: TimelineEvent[];
   sub_issues: IssueSummary[];
+  blocked_by: IssueLink[];
+  blocks: IssueLink[];
 };
 
 export type NewIssue = {
