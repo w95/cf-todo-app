@@ -2,6 +2,7 @@ export const ISSUE_STATES = [
   "backlog",
   "ready",
   "in_progress",
+  "needs_human",
   "in_review",
   "done",
   "canceled",
@@ -12,6 +13,7 @@ export const STATE_LABELS: Record<IssueState, string> = {
   backlog: "Backlog",
   ready: "Ready",
   in_progress: "In Progress",
+  needs_human: "Needs Human",
   in_review: "In Review",
   done: "Done",
   canceled: "Canceled",
@@ -48,13 +50,22 @@ export type IssueAction =
   | "release"
   | "expire"
   | "submit"
+  | "request_approval"
+  | "approve_gate"
+  | "reject_gate"
   | "request_changes"
   | "accept"
   | "cancel";
 
 type Transition = { from: readonly IssueState[]; to: IssueState; actor: MemberKind | "system" };
 
-const OPEN_STATES: readonly IssueState[] = ["backlog", "ready", "in_progress", "in_review"];
+const OPEN_STATES: readonly IssueState[] = [
+  "backlog",
+  "ready",
+  "in_progress",
+  "needs_human",
+  "in_review",
+];
 
 export const TRANSITIONS: Record<IssueAction, Transition> = {
   triage: { from: ["backlog"], to: "ready", actor: "human" },
@@ -63,14 +74,20 @@ export const TRANSITIONS: Record<IssueAction, Transition> = {
   release: { from: ["in_progress"], to: "ready", actor: "agent" },
   expire: { from: ["in_progress"], to: "ready", actor: "system" },
   submit: { from: ["in_progress"], to: "in_review", actor: "agent" },
+  request_approval: { from: ["in_progress"], to: "needs_human", actor: "agent" },
+  approve_gate: { from: ["needs_human"], to: "in_progress", actor: "human" },
+  reject_gate: { from: ["needs_human"], to: "ready", actor: "human" },
   request_changes: { from: ["in_review"], to: "ready", actor: "human" },
   accept: { from: ["in_review"], to: "done", actor: "human" },
   cancel: { from: OPEN_STATES, to: "canceled", actor: "human" },
 };
 
+/** Gate decisions go through the gate endpoint, so the gate and the issue always change together. */
+const GATE_ACTIONS: readonly IssueAction[] = ["approve_gate", "reject_gate"];
+
 /** Actions a human can take from the web app, in menu order. */
 export const HUMAN_ACTIONS = (Object.keys(TRANSITIONS) as IssueAction[]).filter(
-  (a) => TRANSITIONS[a].actor === "human",
+  (a) => TRANSITIONS[a].actor === "human" && !GATE_ACTIONS.includes(a),
 );
 
 export const ACTION_LABELS: Record<IssueAction, string> = {
@@ -80,6 +97,9 @@ export const ACTION_LABELS: Record<IssueAction, string> = {
   release: "Release",
   expire: "Expire lease",
   submit: "Submit for review",
+  request_approval: "Request approval",
+  approve_gate: "Approve",
+  reject_gate: "Reject",
   request_changes: "Request changes",
   accept: "Accept",
   cancel: "Cancel issue",
@@ -100,7 +120,9 @@ export function transition(
 }
 
 export function availableActions(state: IssueState, actor: MemberKind): IssueAction[] {
-  return (Object.keys(TRANSITIONS) as IssueAction[]).filter((a) => transition(state, a, actor).ok);
+  return (Object.keys(TRANSITIONS) as IssueAction[]).filter(
+    (a) => !GATE_ACTIONS.includes(a) && transition(state, a, actor).ok,
+  );
 }
 
 /** The action that moves an issue from one state to another, if this actor may take it. */
@@ -150,6 +172,26 @@ export type Artifact = {
   created_at: string;
 };
 
+export const GATE_STATUSES = ["pending", "approved", "rejected"] as const;
+export type GateStatus = (typeof GATE_STATUSES)[number];
+
+/** An agent's request for a human decision before a risky step. */
+export type Gate = {
+  id: string;
+  run_id: string;
+  issue_id: string;
+  question: string;
+  context: string;
+  status: GateStatus;
+  decided_by: Member | null;
+  decided_at: string | null;
+  comment: string | null;
+  created_at: string;
+};
+
+/** A pending gate with the issue it blocks, for the inbox. */
+export type InboxGate = Gate & { issue_title: string; agent: Member };
+
 export type Comment = {
   id: string;
   author: Member;
@@ -176,6 +218,7 @@ export type IssueDetail = IssueSummary & {
   created_by: Member;
   comments: Comment[];
   runs: Run[];
+  gates: Gate[];
   timeline: TimelineEvent[];
   sub_issues: IssueSummary[];
   blocked_by: IssueLink[];

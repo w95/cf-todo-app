@@ -102,6 +102,13 @@ export function AppShell({ children }: { children: ReactNode }) {
         run: () => router.push("/?view=board"),
       },
       {
+        id: "go-inbox",
+        group: "Navigation",
+        label: "Go to inbox",
+        shortcut: "G N",
+        run: () => router.push("/inbox"),
+      },
+      {
         id: "go-agents",
         group: "Navigation",
         label: "Go to agents",
@@ -125,6 +132,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       c: () => setNewIssueOpen(true),
       "g i": () => router.push("/"),
       "g b": () => router.push("/?view=board"),
+      "g n": () => router.push("/inbox"),
       "g a": () => router.push("/settings/agents"),
     },
     !newIssueOpen,
@@ -148,6 +156,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   const nav = [
     { href: "/", label: "Issues", active: pathname === "/" || pathname.startsWith("/issues") },
+    { href: "/inbox", label: "Inbox", active: pathname.startsWith("/inbox") },
     { href: "/settings/agents", label: "Agents", active: pathname.startsWith("/settings/agents") },
     {
       href: "/settings/members",

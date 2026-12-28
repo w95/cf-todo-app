@@ -533,3 +533,151 @@ describe("dependencies", () => {
     expect(item.text).not.toContain("ENG-4");
   });
 });
+
+describe("approval gates", () => {
+  const post = (url: string, headers: Record<string, string>, payload: object = {}) =>
+    app.inject({ method: "POST", url, headers, payload });
+  const open = async (extra: object = {}) => {
+    const claimed = (await claim()).json();
+    const res = await post(`/v1/runs/${claimed.run_id}/approvals`, asAgent(), {
+      lease_token: claimed.lease.token,
+      question: "Drop the legacy table?",
+      context: "Migration 12 removes it.",
+      ...extra,
+    });
+    return { claimed, res };
+  };
+  const decide = (gateId: string, decision: string, comment?: string) =>
+    post(`/v1/gates/${gateId}/decision`, asHuman(), { decision, comment });
+  const heartbeat = async (claimed: { run_id: string; lease: { token: string } }) =>
+    post(`/v1/runs/${claimed.run_id}/heartbeat`, asAgent(), { lease_token: claimed.lease.token });
+  const issueState = async (id: string) =>
+    (await app.inject({ url: `/v1/issues/${id}`, headers: asHuman() })).json().state;
+
+  it("opens a gate, pauses the run and moves the issue to Needs Human", async () => {
+    const { claimed, res } = await open();
+    expect(res.statusCode).toBe(200);
+    const { gate } = res.json();
+    expect(gate).toMatchObject({ status: "pending", question: "Drop the legacy table?" });
+    expect(await issueState(claimed.issue.id)).toBe("needs_human");
+    const inbox = (await app.inject({ url: "/v1/gates", headers: asHuman() })).json();
+    expect(inbox).toHaveLength(1);
+    expect(inbox[0]).toMatchObject({ id: gate.id, issue_title: claimed.issue.title });
+  });
+
+  it("opens a gate through MCP", async () => {
+    const claimed = (await claim()).json();
+    const res = await app.inject({
+      method: "POST",
+      url: "/mcp",
+      headers: { ...asAgent(), accept: "application/json, text/event-stream" },
+      payload: {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "request_approval",
+          arguments: {
+            run_id: claimed.run_id,
+            lease_token: claimed.lease.token,
+            question: "Deploy?",
+          },
+        },
+      },
+    });
+    const result = JSON.parse(res.json().result.content[0].text);
+    expect(result.gate.status).toBe("pending");
+    expect(await issueState(claimed.issue.id)).toBe("needs_human");
+  });
+
+  it("returns the same gate for a retry with the same idempotency key", async () => {
+    const { claimed, res } = await open({ idempotency_key: "k1" });
+    const retry = await post(`/v1/runs/${claimed.run_id}/approvals`, asAgent(), {
+      lease_token: claimed.lease.token,
+      question: "Drop the legacy table?",
+      idempotency_key: "k1",
+    });
+    expect(retry.json().gate.id).toBe(res.json().gate.id);
+    const detail = (
+      await app.inject({ url: `/v1/issues/${claimed.issue.id}`, headers: asHuman() })
+    ).json();
+    expect(detail.gates).toHaveLength(1);
+  });
+
+  it("never hands out a Needs Human issue", async () => {
+    const { claimed } = await open();
+    await db.query("UPDATE leases SET expires_at = now() - interval '1 second'");
+    const next = (await claim()).json();
+    expect(next.issue.id).not.toBe(claimed.issue.id);
+    const rest = await claim();
+    if (rest.statusCode === 200) expect(rest.json().issue.id).not.toBe(claimed.issue.id);
+  });
+
+  it("keeps the lease past its expiry while the gate is pending", async () => {
+    const { claimed } = await open();
+    await db.query("UPDATE leases SET expires_at = now() - interval '1 hour'");
+    await claim();
+    await claim();
+    expect(await issueState(claimed.issue.id)).toBe("needs_human");
+    const hb = await heartbeat(claimed);
+    expect(hb.statusCode).toBe(200);
+    expect(hb.json().gate.status).toBe("pending");
+  });
+
+  it("resumes the run on approval and shows the agent the comment", async () => {
+    const { claimed, res } = await open();
+    const decided = await decide(res.json().gate.id, "approved", "Go ahead");
+    expect(decided.statusCode).toBe(200);
+    expect(decided.json()).toMatchObject({
+      status: "approved",
+      comment: "Go ahead",
+      decided_by: { name: "Ada Admin" },
+    });
+    expect(decided.json().decided_at).toBeTruthy();
+    expect(await issueState(claimed.issue.id)).toBe("in_progress");
+    const hb = (await heartbeat(claimed)).json();
+    expect(hb).toMatchObject({
+      run_ended: false,
+      gate: { status: "approved", comment: "Go ahead" },
+    });
+    const pack = (
+      await app.inject({ url: `/v1/issues/${claimed.issue.id}/context`, headers: asAgent() })
+    ).json();
+    expect(JSON.stringify(pack.items)).toContain("Go ahead");
+    expect((await app.inject({ url: "/v1/gates", headers: asHuman() })).json()).toEqual([]);
+  });
+
+  it("ends the run on rejection and tells the agent through heartbeat", async () => {
+    const { claimed, res } = await open();
+    await decide(res.json().gate.id, "rejected", "Too risky");
+    expect(await issueState(claimed.issue.id)).toBe("ready");
+    const hb = await heartbeat(claimed);
+    expect(hb.statusCode).toBe(200);
+    expect(hb.json()).toMatchObject({
+      run_ended: true,
+      gate: { status: "rejected", comment: "Too risky" },
+    });
+    const detail = (
+      await app.inject({ url: `/v1/issues/${claimed.issue.id}`, headers: asHuman() })
+    ).json();
+    expect(detail.runs[0].status).toBe("released");
+    expect((await claim()).json().issue.id).toBe(claimed.issue.id);
+  });
+
+  it("rejects a second decision and non-human deciders", async () => {
+    const { res } = await open();
+    const id = res.json().gate.id;
+    expect((await decide(id, "approved")).statusCode).toBe(200);
+    const again = await decide(id, "rejected");
+    expect(again.statusCode).toBe(409);
+    expect(again.json().error.code).toBe("gate_decided");
+    const asBot = await post(`/v1/gates/${id}/decision`, asAgent(), { decision: "approved" });
+    expect(asBot.statusCode).toBe(403);
+  });
+
+  it("does not let a human move the issue out of Needs Human through the action endpoint", async () => {
+    const { claimed } = await open();
+    const res = await post(`/v1/issues/${claimed.issue.id}/actions/approve_gate`, asHuman());
+    expect(res.statusCode).toBe(400);
+  });
+});

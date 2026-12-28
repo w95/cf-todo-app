@@ -92,6 +92,12 @@ export function registerMcp(
       ({ run_id, ...args }) => service.attachArtifact(agent, run_id, args),
     );
     tool(
+      "request_approval",
+      "Pause your run and ask a human to approve a risky step. The issue moves to Needs Human and you keep your lease with no timeout. Poll heartbeat or get_issue_context for the decision: approved means carry on; rejected means the run has ended and the issue went back to Ready. Pass an idempotency_key so a retry does not open a second gate.",
+      { ...run, ...s.approvalBody.shape },
+      async ({ run_id, ...args }) => ({ gate: await service.requestApproval(agent, run_id, args) }),
+    );
+    tool(
       "submit_for_review",
       "Finish the run and send the issue to a human for review. Ends your lease.",
       { ...run, ...s.submitBody.shape },

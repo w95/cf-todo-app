@@ -283,8 +283,21 @@ export async function buildApp(db: Db, config: AppConfig) {
   runRoute("sub-issues", s.subIssueBody, service.createSubIssue);
   runRoute("dependencies", s.runDependencyBody, service.addRunDependency);
   runRoute("dependencies/remove", s.runDependencyBody, service.removeRunDependency);
+  runRoute("approvals", s.approvalBody, async (agent, runId, body) => ({
+    gate: await service.requestApproval(agent, runId, body),
+  }));
   runRoute("submit", s.submitBody, service.submit);
   runRoute("release", s.releaseBody, service.release);
+
+  app.get("/v1/gates", async (req) => {
+    authorize(req, "human");
+    return service.listGates();
+  });
+
+  app.post("/v1/gates/:id/decision", async (req) => {
+    const { decision, comment } = s.decideBody.parse(req.body);
+    return service.decideGate(authorize(req, "human"), param(req, "id"), decision, comment);
+  });
 
   app.get("/v1/agents", async (req) => {
     authorize(req, "human");

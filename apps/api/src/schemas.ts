@@ -106,3 +106,15 @@ export const acceptInvite = z.object({
   name: z.string().trim().min(1).max(80),
   password: z.string().min(8).max(200),
 });
+
+export const approvalBody = z.object({
+  lease_token: leaseToken,
+  question: z.string().trim().min(1).max(2000),
+  context: z.string().max(20_000).optional(),
+  idempotency_key: z.string().min(1).max(200).optional(),
+});
+
+export const decideBody = z.object({
+  decision: z.enum(["approved", "rejected"]),
+  comment: z.string().trim().min(1).max(20_000).optional(),
+});

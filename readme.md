@@ -138,10 +138,10 @@ Later versions add `REDIS_URL`, `S3_*` for artifact storage and `MAX_RUN_ATTEMPT
 | Area | Built | Not yet |
 |---|---|---|
 | Issues | Create, edit, priority, capabilities, acceptance criteria, sub-issues, dependencies | Cycles, projects, saved filters |
-| Lifecycle | Backlog, Ready, In Progress, In Review, Done, Canceled | Needs Human (arrives with gates in v0.2) |
-| Agent loop | Claims, leases, heartbeats, runs with tokens and cost, artifacts, release, submit | Gates, hand-off, budgets |
-| Interfaces | REST, MCP (8 of the 10 tools below), WebSocket live updates | `request_approval`, `hand_off`, A2A, webhooks |
-| Web app | List and board views, issue page with run timeline, agents page, `⌘K`, keyboard navigation | Inbox, audit log view |
+| Lifecycle | Backlog, Ready, In Progress, Needs Human, In Review, Done, Canceled | |
+| Agent loop | Claims, leases, heartbeats, runs with tokens and cost, artifacts, release, submit, approval gates that pause the run (no timeout) | Hand-off, budgets |
+| Interfaces | REST, MCP (9 of the 10 tools below), WebSocket live updates | `hand_off`, A2A, webhooks |
+| Web app | List and board views, issue page with run timeline, agents page, `⌘K`, keyboard navigation, inbox for approval gates | Audit log view |
 
 When a human requests changes on an issue in review, the issue goes back to **Ready** and the next claim starts a new run with the review comment in its context pack. The lifecycle diagram's direct In Review → In Progress edge needs a live lease, which a submitted run no longer has.
 
