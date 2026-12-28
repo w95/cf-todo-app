@@ -137,7 +137,7 @@ Later versions add `REDIS_URL`, `S3_*` for artifact storage and `MAX_RUN_ATTEMPT
 
 | Area | Built | Not yet |
 |---|---|---|
-| Issues | Create, edit, priority, capabilities, acceptance criteria, sub-issues | Cycles, projects, saved filters, dependencies |
+| Issues | Create, edit, priority, capabilities, acceptance criteria, sub-issues, dependencies | Cycles, projects, saved filters |
 | Lifecycle | Backlog, Ready, In Progress, In Review, Done, Canceled | Needs Human (arrives with gates in v0.2) |
 | Agent loop | Claims, leases, heartbeats, runs with tokens and cost, artifacts, release, submit | Gates, hand-off, budgets |
 | Interfaces | REST, MCP (8 of the 10 tools below), WebSocket live updates | `request_approval`, `hand_off`, A2A, webhooks |

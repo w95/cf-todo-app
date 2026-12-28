@@ -252,6 +252,18 @@ export async function buildApp(db: Db, config: AppConfig) {
     ),
   );
 
+  app.post("/v1/issues/:id/dependencies", async (req) =>
+    service.addDependency(
+      authorize(req, "human"),
+      param(req, "id"),
+      s.dependencyBody.parse(req.body).blocked_by_id,
+    ),
+  );
+
+  app.delete("/v1/issues/:id/dependencies/:blockerId", async (req) =>
+    service.removeDependency(authorize(req, "human"), param(req, "id"), param(req, "blockerId")),
+  );
+
   app.get("/v1/issues/:id/context", async (req) => {
     authorize(req);
     return service.getContext(param(req, "id"), s.contextQuery.parse(req.query).budget);
@@ -269,6 +281,8 @@ export async function buildApp(db: Db, config: AppConfig) {
   runRoute("comments", s.runCommentBody, service.addRunComment);
   runRoute("artifacts", s.artifactBody, service.attachArtifact);
   runRoute("sub-issues", s.subIssueBody, service.createSubIssue);
+  runRoute("dependencies", s.runDependencyBody, service.addRunDependency);
+  runRoute("dependencies/remove", s.runDependencyBody, service.removeRunDependency);
   runRoute("submit", s.submitBody, service.submit);
   runRoute("release", s.releaseBody, service.release);
 

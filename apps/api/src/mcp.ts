@@ -74,6 +74,18 @@ export function registerMcp(
       ({ run_id, ...args }) => service.createSubIssue(agent, run_id, args),
     );
     tool(
+      "add_dependency",
+      "Declare that the issue you hold is blocked by another issue. It is rejected if it would create a cycle.",
+      { ...run, ...s.dependencyBody.shape, lease_token: s.leaseToken },
+      ({ run_id, ...args }) => service.addRunDependency(agent, run_id, args),
+    );
+    tool(
+      "remove_dependency",
+      "Remove a blocker from the issue you hold.",
+      { ...run, ...s.dependencyBody.shape, lease_token: s.leaseToken },
+      ({ run_id, ...args }) => service.removeRunDependency(agent, run_id, args),
+    );
+    tool(
       "attach_artifact",
       "Link a PR, file, link or report to your run.",
       { ...run, ...s.artifactBody.shape },

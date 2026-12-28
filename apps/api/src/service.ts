@@ -7,6 +7,7 @@ import {
   type Invite,
   type IssueAction,
   type IssueDetail,
+  type IssueLink,
   type IssuePatch,
   type IssueState,
   type IssueSummary,
@@ -17,6 +18,7 @@ import {
   PRIORITIES,
   type Run,
   type RunStatus,
+  STATE_LABELS,
   type TimelineEvent,
   TRANSITIONS,
   transition,
@@ -48,6 +50,9 @@ const SUMMARY_SELECT = `
   LEFT JOIN leases l ON l.issue_id = i.id`;
 
 const PRIORITY_ORDER = `array_position(ARRAY[${PRIORITIES.map((p) => `'${p}'`).join(",")}], i.priority)`;
+
+/** A blocker stays open until it is Done or Canceled. In review still blocks. */
+const OPEN_BLOCKER = "b.state NOT IN ('done', 'canceled')";
 
 const INVITE_DAYS = 7;
 
@@ -173,7 +178,7 @@ export function createService(db: Db, { leaseTtlSeconds, publish }: ServiceOptio
       [id],
     );
     if (!issue) throw new ApiError(404, "not_found", `Issue ${id} does not exist`);
-    const [comments, runs, artifacts, timeline, subIssues] = await Promise.all([
+    const [comments, runs, artifacts, timeline, subIssues, blockedBy, blocks] = await Promise.all([
       sql.query<Comment>(
         `SELECT c.id, ${MEMBER_JSON("m")} AS author, c.run_id, c.body, c.created_at
          FROM comments c JOIN members m ON m.id = c.author_id WHERE c.issue_id = $1 ORDER BY c.created_at`,
@@ -196,6 +201,16 @@ export function createService(db: Db, { leaseTtlSeconds, publish }: ServiceOptio
         [id],
       ),
       sql.query<IssueSummary>(`${SUMMARY_SELECT} WHERE i.parent_id = $1 ORDER BY i.number`, [id]),
+      sql.query<IssueLink>(
+        `SELECT b.id, b.title, b.state FROM issue_dependencies d
+         JOIN issues b ON b.id = d.blocked_by_id WHERE d.issue_id = $1 ORDER BY b.team_id, b.number`,
+        [id],
+      ),
+      sql.query<IssueLink>(
+        `SELECT b.id, b.title, b.state FROM issue_dependencies d
+         JOIN issues b ON b.id = d.issue_id WHERE d.blocked_by_id = $1 ORDER BY b.team_id, b.number`,
+        [id],
+      ),
     ]);
     return {
       ...issue,
@@ -206,7 +221,77 @@ export function createService(db: Db, { leaseTtlSeconds, publish }: ServiceOptio
       })),
       timeline,
       sub_issues: subIssues,
+      blocked_by: blockedBy,
+      blocks,
     };
+  }
+
+  async function addDependencyTx(
+    sql: Sql,
+    actor: Principal,
+    issueId: string,
+    blockerId: string,
+    run: string | null,
+  ) {
+    if (issueId === blockerId) {
+      throw new ApiError(422, "self_dependency", `${issueId} cannot be blocked by itself`);
+    }
+    // Lock both rows in a fixed order, so two opposite adds serialize and cannot both pass the check.
+    for (const id of [issueId, blockerId].sort()) await lockIssue(sql, id);
+    const [cycle] = await sql.query(
+      `WITH RECURSIVE upstream(id) AS (
+         SELECT $2::text
+         UNION
+         SELECT d.blocked_by_id FROM issue_dependencies d JOIN upstream u ON d.issue_id = u.id
+       )
+       SELECT 1 FROM upstream WHERE id = $1`,
+      [issueId, blockerId],
+    );
+    if (cycle) {
+      throw new ApiError(
+        422,
+        "dependency_cycle",
+        `${issueId} cannot be blocked by ${blockerId}: ${blockerId} already depends on ${issueId}, directly or through other issues`,
+      );
+    }
+    const added = await sql.query(
+      `INSERT INTO issue_dependencies (issue_id, blocked_by_id) VALUES ($1, $2)
+       ON CONFLICT DO NOTHING RETURNING issue_id`,
+      [issueId, blockerId],
+    );
+    if (added.length) {
+      await logEvent(sql, {
+        issue: issueId,
+        actor: actor.id,
+        run: run ?? undefined,
+        type: "dependency.added",
+        data: { blocked_by_id: blockerId },
+      });
+    }
+  }
+
+  async function removeDependencyTx(
+    sql: Sql,
+    actor: Principal,
+    issueId: string,
+    blockerId: string,
+    run: string | null,
+  ) {
+    await lockIssue(sql, issueId);
+    const removed = await sql.query(
+      "DELETE FROM issue_dependencies WHERE issue_id = $1 AND blocked_by_id = $2 RETURNING issue_id",
+      [issueId, blockerId],
+    );
+    if (!removed.length) {
+      throw new ApiError(404, "not_found", `${issueId} is not blocked by ${blockerId}`);
+    }
+    await logEvent(sql, {
+      issue: issueId,
+      actor: actor.id,
+      run: run ?? undefined,
+      type: "dependency.removed",
+      data: { blocked_by_id: blockerId },
+    });
   }
 
   /** Returns leases that ran out to the queue. Called on a timer and before every claim. */
@@ -336,6 +421,9 @@ export function createService(db: Db, { leaseTtlSeconds, publish }: ServiceOptio
         const [issue] = await sql.query<{ id: string }>(
           `SELECT i.id FROM issues i JOIN teams t ON t.id = i.team_id
            WHERE t.key = $1 AND i.state = 'ready' AND i.capabilities <@ $2::text[]
+             AND NOT EXISTS (
+               SELECT 1 FROM issue_dependencies d JOIN issues b ON b.id = d.blocked_by_id
+               WHERE d.issue_id = i.id AND ${OPEN_BLOCKER})
            ORDER BY ${PRIORITY_ORDER}, i.created_at
            LIMIT 1 FOR UPDATE OF i SKIP LOCKED`,
           [req.team, capabilities],
@@ -475,6 +563,52 @@ export function createService(db: Db, { leaseTtlSeconds, publish }: ServiceOptio
       return getIssue(subId);
     },
 
+    /** Makes `issueId` wait for `blockerId`. Rejects self-dependencies and cycles. */
+    async addDependency(actor: Principal, issueId: string, blockerId: string) {
+      await db.tx((sql) => addDependencyTx(sql, actor, issueId, blockerId, null));
+      publish({ type: "dependency.added", issue_id: issueId });
+      publish({ type: "dependency.added", issue_id: blockerId });
+      return getIssue(issueId);
+    },
+
+    async removeDependency(actor: Principal, issueId: string, blockerId: string) {
+      await db.tx((sql) => removeDependencyTx(sql, actor, issueId, blockerId, null));
+      publish({ type: "dependency.removed", issue_id: issueId });
+      publish({ type: "dependency.removed", issue_id: blockerId });
+      return getIssue(issueId);
+    },
+
+    /** The same as addDependency, for the issue an agent holds. */
+    async addRunDependency(
+      agent: Principal,
+      runId: string,
+      req: { lease_token: string; blocked_by_id: string },
+    ) {
+      const issueId = await db.tx(async (sql) => {
+        const issueId = await holdLease(sql, agent, runId, req.lease_token);
+        await addDependencyTx(sql, agent, issueId, req.blocked_by_id, runId);
+        return issueId;
+      });
+      publish({ type: "dependency.added", issue_id: issueId });
+      publish({ type: "dependency.added", issue_id: req.blocked_by_id });
+      return getIssue(issueId);
+    },
+
+    async removeRunDependency(
+      agent: Principal,
+      runId: string,
+      req: { lease_token: string; blocked_by_id: string },
+    ) {
+      const issueId = await db.tx(async (sql) => {
+        const issueId = await holdLease(sql, agent, runId, req.lease_token);
+        await removeDependencyTx(sql, agent, issueId, req.blocked_by_id, runId);
+        return issueId;
+      });
+      publish({ type: "dependency.removed", issue_id: issueId });
+      publish({ type: "dependency.removed", issue_id: req.blocked_by_id });
+      return getIssue(issueId);
+    },
+
     async submit(agent: Principal, runId: string, req: { lease_token: string; summary: string }) {
       const issueId = await db.tx(async (sql) => {
         const issueId = await holdLease(sql, agent, runId, req.lease_token);
@@ -510,6 +644,9 @@ export function createService(db: Db, { leaseTtlSeconds, publish }: ServiceOptio
     async getContext(id: string, budget: number) {
       const issue = await getIssue(id);
       const parent = issue.parent_id ? await getIssue(issue.parent_id) : null;
+      const openBlockers = issue.blocked_by.filter(
+        (b) => b.state !== "done" && b.state !== "canceled",
+      );
       const issueText = [
         `# ${issue.id}: ${issue.title}`,
         `Priority: ${issue.priority}. State: ${issue.state}.`,
@@ -528,6 +665,15 @@ export function createService(db: Db, { leaseTtlSeconds, publish }: ServiceOptio
                 kind: "parent_issue" as const,
                 author: parent.created_by,
                 text: `# ${parent.id}: ${parent.title}\n\n${parent.description}`,
+              },
+            ]
+          : []),
+        ...(openBlockers.length
+          ? [
+              {
+                kind: "blockers" as const,
+                author: issue.created_by,
+                text: `Blocked by open issues:\n${openBlockers.map((b) => `- ${b.id}: ${b.title} (${STATE_LABELS[b.state]})`).join("\n")}`,
               },
             ]
           : []),
@@ -715,7 +861,7 @@ export function createService(db: Db, { leaseTtlSeconds, publish }: ServiceOptio
 export type Service = ReturnType<typeof createService>;
 
 type ContextItem = {
-  kind: "issue" | "parent_issue" | "comment" | "previous_run";
+  kind: "issue" | "parent_issue" | "blockers" | "comment" | "previous_run";
   author: Member;
   text: string;
   at?: string;
